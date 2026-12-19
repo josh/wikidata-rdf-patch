@@ -250,3 +250,72 @@ def test_stream_text_dry_run_logs_edits_and_writes_nothing(
     messages = [record.getMessage() for record in caplog.records]
     assert "Edit Q42" in messages
     assert "Finished with 0 statements published, 0 errored, 1 skipped" in messages
+
+
+def _new_item(imdb_id: str) -> str:
+    return rf"""
+        [] a wikibase:Item ;
+          rdfs:label "Person {imdb_id}"@en ;
+          schema:description "example person"@en ;
+          wikidatabots:ifNoneMatch "haswbstatement:\"P345={imdb_id}\"" ;
+          wdt:P31 wd:Q5 ;
+          wdt:P345 "{imdb_id}" .
+    """
+
+
+def test_stream_dry_run_previews_new_items() -> None:
+    unguarded = '_:item a wikibase:Item ; rdfs:label "Example"@en ; wdt:P31 wd:Q5 .'
+    result = CliRunner().invoke(
+        main,
+        ["--stream", "--dry-run", "--output-format", "json"],
+        input=_requests(
+            ("new", _new_item("no-such-id")),
+            ("unguarded", unguarded),
+            ("existing", _new_item("nm0010930")),
+        ),
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 0, result.output
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [(r["type"], r["id"], r["status"]) for r in records] == [
+        ("edit", "new", "skipped"),
+        ("result", "new", "done"),
+        ("result", "unguarded", "error"),
+        ("edit", "existing", "exists"),
+        ("result", "existing", "done"),
+    ]
+    assert records[0]["qid"] is None
+    assert records[0]["labels"] == {"en": "Person no-such-id"}
+    assert records[0]["descriptions"] == {"en": "example person"}
+    assert sorted(s["property"] for s in records[0]["statements"]) == ["P31", "P345"]
+    assert records[1]["skipped"] == 2
+    assert "ifNoneMatch" in records[2]["reason"]
+    assert records[3]["qid"] == "Q42"
+    assert records[4]["published"] == 0
+
+
+def test_dry_run_previews_new_items_and_edits(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    root_logger = logging.getLogger()
+    original_level = root_logger.level
+    try:
+        root_logger.setLevel(logging.WARNING)
+        result = CliRunner().invoke(
+            main,
+            ["--dry-run"],
+            input=_new_item("no-such-id")
+            + _new_item("nm0010930")
+            + 'wd:Q42 wdt:P370 "Dry run preview for Q42".',
+            catch_exceptions=False,
+        )
+    finally:
+        root_logger.setLevel(original_level)
+
+    assert result.exit_code == 0, result.output
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Edit Q42" in messages
+    assert "Create item: Person no-such-id" in messages
+    assert "Skip new item, Q42 exists: Person nm0010930" in messages
+    assert "Finished with 0 statements published, 0 errored, 5 skipped" in messages

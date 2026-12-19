@@ -8,6 +8,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import TextIO
 
 from rdflib import XSD, Graph
@@ -48,6 +49,8 @@ WDV = Namespace("http://www.wikidata.org/value/")
 WDNO = Namespace("http://www.wikidata.org/prop/novalue/")
 RDF = Namespace("http://www.w3.org/1999/02/22-rdf-syntax-ns#")
 WIKIBASE = Namespace("http://wikiba.se/ontology#")
+RDFS = Namespace("http://www.w3.org/2000/01/rdf-schema#")
+SCHEMA = Namespace("http://schema.org/")
 GEO = Namespace("http://www.opengis.net/ont/geosparql#")
 COMMONS_MEDIA = Namespace("http://commons.wikimedia.org/wiki/Special:FilePath/")
 
@@ -1085,3 +1088,89 @@ def process_graph(
         assert len(statements) > 0
         lastrevid = items[qid]["lastrevid"]
         yield qid, lastrevid, statements, summary
+
+
+@dataclass
+class NewItem:
+    if_none_match: str
+    labels: wikidata_typing.Labels
+    descriptions: wikidata_typing.Descriptions
+    claims: list[wikidata_typing.Statement]
+    summary: str | None
+
+
+def _resolve_terms(
+    graph: Graph, subject: BNode, predicate: URIRef
+) -> dict[str, wikidata_typing.MultilingualTextValue]:
+    terms: dict[str, wikidata_typing.MultilingualTextValue] = {}
+    for object in graph_objects(graph, subject, predicate):
+        if not isinstance(object, Literal) or not object.language:
+            raise ValueError(f"new item needs a language on {object!r}")
+        if object.language in terms:
+            raise ValueError(f"new item has two {object.language} values: {object!r}")
+        terms[object.language] = {
+            "language": object.language,
+            "value": str(object),
+        }
+    return terms
+
+
+def _resolve_if_none_match(graph: Graph, subject: BNode) -> str:
+    queries = list(graph_objects(graph, subject, WIKIDATABOTS.ifNoneMatch))
+    if len(queries) != 1 or not str(queries[0]).strip():
+        raise ValueError("new item needs exactly one wikidatabots:ifNoneMatch query")
+    return str(queries[0])
+
+
+def process_new_items(
+    input: TextIO,
+    user_agent: str = mediawiki_api.DEFAULT_USER_AGENT,
+    deadline: float = float("inf"),
+    property_datatypes: PropertyDatatypes | None = None,
+) -> Iterator[NewItem]:
+    graph = Graph()
+    graph.parse(data=PREFIXES + input.read())
+
+    subjects = [
+        subject
+        for subject in graph_subjects(graph)
+        if isinstance(subject, BNode) and (subject, RDF.type, WIKIBASE.Item) in graph
+    ]
+    if not subjects:
+        return
+
+    property_datatypes = _prefetch_property_datatypes(
+        graph, user_agent, deadline, property_datatypes
+    )
+
+    for subject in subjects:
+        if_none_match = _resolve_if_none_match(graph, subject)
+        labels = _resolve_terms(graph, subject, RDFS.label)
+        if not labels:
+            raise ValueError("new item needs an rdfs:label")
+
+        draft: wikidata_typing.Item = {
+            "type": "item",
+            "title": "",
+            "lastrevid": 0,
+            "id": "Q0",
+        }
+        edit_summaries: set[str] = set()
+        _update_item(
+            graph=graph,
+            property_datatypes=property_datatypes,
+            item=draft,
+            item_subject=subject,
+            edit_summaries=edit_summaries,
+        )
+        claims = list(_item_statements(draft))
+        for statement in claims:
+            statement.pop("id")
+
+        yield NewItem(
+            if_none_match=if_none_match,
+            labels=labels,
+            descriptions=_resolve_terms(graph, subject, SCHEMA.description),
+            claims=claims,
+            summary=", ".join(sorted(edit_summaries)) or None,
+        )

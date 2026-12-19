@@ -12,7 +12,12 @@ from tqdm.contrib.logging import logging_redirect_tqdm
 
 from wikidata_rdf_patch import actions_logging, mediawiki_api, wikidata_typing
 
-from .rdf_patch import PropertyDatatypes, process_graph
+from .rdf_patch import (
+    NewItem,
+    PropertyDatatypes,
+    process_graph,
+    process_new_items,
+)
 
 actions_logging.setup()
 logger = logging.getLogger("wikidata-rdf-patch")
@@ -90,8 +95,18 @@ def _log_edit(
         logger.info(f" ⮑ {statement_id} / {statement_snak}")
 
 
+def _log_new_item(qid: str | None, status: str, item: NewItem) -> None:
+    label = next(iter(item.labels.values()))["value"]
+    if status == "exists":
+        logger.info(f"Skip new item, {qid} exists: {label}")
+        return
+    logger.info(f"Create {qid or 'item'}: {label}")
+    for statement in item.claims:
+        logger.info(f" ⮑ {statement['mainsnak']['property']}")
+
+
 def _edit_record(
-    qid: str,
+    qid: str | None,
     summary: str | None,
     claims: list[wikidata_typing.Statement],
     status: str,
@@ -107,6 +122,18 @@ def _edit_record(
         {"property": statement["mainsnak"]["property"], "guid": statement.get("id")}
         for statement in claims
     ]
+    return record
+
+
+def _new_item_record(
+    qid: str | None,
+    status: str,
+    item: NewItem,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    record = _edit_record(qid, item.summary, item.claims, status, request_id)
+    record["labels"] = {k: v["value"] for k, v in item.labels.items()}
+    record["descriptions"] = {k: v["value"] for k, v in item.descriptions.items()}
     return record
 
 
@@ -132,6 +159,37 @@ def _result_record(
 
 def _write(record: dict[str, Any]) -> None:
     click.echo(json.dumps(record))
+
+
+def _wait_between_edits(min_time_between_edits: int, last_edit: float) -> None:
+    wait_time = max(0, min_time_between_edits - (time.time() - last_edit))
+    if wait_time > 0:
+        logger.debug("Waiting for %.1f seconds", wait_time)
+        time.sleep(wait_time)
+
+
+def _create_item(
+    item: NewItem,
+    session: mediawiki_api.Session | None,
+    user_agent: str,
+    deadline: float,
+) -> tuple[str | None, str]:
+    if matches := mediawiki_api.search_items(item.if_none_match, user_agent, deadline):
+        return matches[0], "exists"
+    if session is None:
+        return None, "skipped"
+    qid = mediawiki_api.wbeditentity(
+        session=session,
+        qid=None,
+        edit_data={
+            "labels": item.labels,
+            "descriptions": item.descriptions,
+            "claims": item.claims,
+        },
+        summary=item.summary,
+        deadline=deadline,
+    )
+    return qid, "published"
 
 
 def _stream_request(line: str, number: int) -> tuple[str, str]:
@@ -174,8 +232,17 @@ def _stream(
             deadline = time.monotonic() + seconds
             current: tuple[str, str | None, list[wikidata_typing.Statement]] | None
             current = None
+            current_item: NewItem | None = None
 
             try:
+                new_items = list(
+                    process_new_items(
+                        input=io.StringIO(turtle),
+                        user_agent=user_agent,
+                        deadline=deadline,
+                        property_datatypes=property_datatypes,
+                    )
+                )
                 edits = process_graph(
                     input=io.StringIO(turtle),
                     blocked_qids=blocked_qids,
@@ -192,12 +259,7 @@ def _stream(
                         result["skipped"] += len(claims)
                         status = "skipped"
                     else:
-                        wait_time = max(
-                            0, min_time_between_edits - (time.time() - last_edit)
-                        )
-                        if wait_time > 0:
-                            logger.debug("Waiting for %.1f seconds", wait_time)
-                            time.sleep(wait_time)
+                        _wait_between_edits(min_time_between_edits, last_edit)
                         mediawiki_api.wbeditentity(
                             session=session,
                             qid=qid,
@@ -213,6 +275,22 @@ def _stream(
                     if json_output:
                         _write(_edit_record(qid, summary, claims, status, request_id))
                     current = None
+
+                for item in new_items:
+                    current_item = item
+                    if session is not None:
+                        _wait_between_edits(min_time_between_edits, last_edit)
+                    new_qid, status = _create_item(item, session, user_agent, deadline)
+                    if status == "published":
+                        last_edit = time.time()
+                        result["published"] += len(item.claims)
+                    else:
+                        result["skipped"] += len(item.claims)
+                    if json_output:
+                        _write(_new_item_record(new_qid, status, item, request_id))
+                    else:
+                        _log_new_item(new_qid, status, item)
+                    current_item = None
             except mediawiki_api.RetriesExhaustedError as e:
                 logger.warning("Stopping at %s: %s", request_id, e)
                 result["status"] = "stopped"
@@ -225,6 +303,12 @@ def _stream(
                     result["errored"] = len(current[2])
                     if json_output:
                         _write(_edit_record(*current, "errored", request_id))
+                elif current_item is not None:
+                    result["errored"] = len(current_item.claims)
+                    if json_output:
+                        _write(
+                            _new_item_record(None, "errored", current_item, request_id)
+                        )
 
             published += result["published"]
             errored += result["errored"]
@@ -359,12 +443,20 @@ def main(
             )
             logger.info("Loaded %i QIDs from blocklist", len(blocked_qids))
 
+        turtle = "" if stream else input.read()
+        new_items = list(
+            process_new_items(
+                input=io.StringIO(turtle),
+                user_agent=user_agent,
+                deadline=deadline,
+            )
+        )
         edits = (
             []
             if stream
             else list(
                 process_graph(
-                    input=input,
+                    input=io.StringIO(turtle),
                     blocked_qids=blocked_qids,
                     user_agent=user_agent,
                     deadline=deadline,
@@ -394,6 +486,7 @@ def main(
         return
 
     total = sum(len(claims) for _, _, claims, _ in edits)
+    total += sum(len(item.claims) for item in new_items)
     published = 0
     errored = 0
     status = "done"
@@ -421,10 +514,7 @@ def main(
                     )
                     status, reason = "stopped", "deadline reached"
                     break
-                wait_time = max(0, min_time_between_edits - (time.time() - last_edit))
-                if wait_time > 0:
-                    logger.debug("Waiting for %.1f seconds", wait_time)
-                    time.sleep(wait_time)
+                _wait_between_edits(min_time_between_edits, last_edit)
 
                 try:
                     mediawiki_api.wbeditentity(
@@ -448,6 +538,42 @@ def main(
                 last_edit = time.time()
                 if json_output:
                     _write(_edit_record(qid, summary, claims, "published"))
+
+            for index, item in enumerate(new_items):
+                if status == "stopped":
+                    break
+                if session is not None:
+                    if time.monotonic() >= deadline:
+                        logger.warning(
+                            "Stopping at %i/%i new items: deadline reached",
+                            index,
+                            len(new_items),
+                        )
+                        status, reason = "stopped", "deadline reached"
+                        break
+                    _wait_between_edits(min_time_between_edits, last_edit)
+                try:
+                    new_qid, item_status = _create_item(
+                        item, session, user_agent, deadline
+                    )
+                except mediawiki_api.RetriesExhaustedError as e:
+                    logger.warning(
+                        "Stopping at %i/%i new items: %s", index, len(new_items), e
+                    )
+                    status, reason = "stopped", str(e)
+                    break
+                except Exception:
+                    errored += len(item.claims)
+                    if json_output:
+                        _write(_new_item_record(None, "errored", item))
+                    raise
+                if item_status == "published":
+                    last_edit = time.time()
+                    published += len(item.claims)
+                if json_output:
+                    _write(_new_item_record(new_qid, item_status, item))
+                else:
+                    _log_new_item(new_qid, item_status, item)
 
             if session is not None:
                 mediawiki_api.logout(session)

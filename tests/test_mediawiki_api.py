@@ -80,3 +80,28 @@ def test_wbgetentities_item() -> None:
         entities["Q42"]["claims"]["P31"][0]["mainsnak"]["datavalue"]["value"]["id"]
         == "Q5"
     )
+
+
+def test_search_items() -> None:
+    assert mediawiki_api.search_items(
+        'haswbstatement:"P345=nm0010930"',
+        user_agent=mediawiki_api.DEFAULT_USER_AGENT,
+    ) == ["Q42"]
+
+
+def test_search_items_without_match() -> None:
+    assert (
+        mediawiki_api.search_items(
+            'haswbstatement:"P345=no-such-id"',
+            user_agent=mediawiki_api.DEFAULT_USER_AGENT,
+        )
+        == []
+    )
+
+
+def test_search_items_rejects_invalid_query() -> None:
+    with pytest.raises(mediawiki_api.Error, match="search-warning"):
+        _ = mediawiki_api.search_items(
+            "haswbstatement:foo",
+            user_agent=mediawiki_api.DEFAULT_USER_AGENT,
+        )

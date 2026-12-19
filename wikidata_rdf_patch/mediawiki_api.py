@@ -313,6 +313,23 @@ def wbgetentities(
     return entities
 
 
+# https://www.wikidata.org/w/api.php?action=help&modules=query%2Bsearch
+def search_items(
+    query: str,
+    user_agent: str,
+    deadline: float = float("inf"),
+) -> list[str]:
+    resp = _get(
+        action="query",
+        params={"list": "search", "srsearch": query, "srnamespace": "0"},
+        user_agent=user_agent,
+        deadline=deadline,
+    )
+    if warnings := resp.get("warnings", {}).get("search"):
+        raise Error(code="search-warning", info=f"{query}: {warnings}")
+    return [result["title"] for result in resp["query"]["search"]]
+
+
 class WikibaseEditEntityData(TypedDict, total=False):
     labels: Labels
     descriptions: Descriptions
@@ -322,25 +339,28 @@ class WikibaseEditEntityData(TypedDict, total=False):
 # https://www.wikidata.org/w/api.php?action=help&modules=wbeditentity
 def wbeditentity(
     session: Session,
-    qid: str,
+    qid: str | None,
     edit_data: WikibaseEditEntityData,
     baserevid: int | None = None,
     summary: str | None = None,
     retries: int = DEFAULT_RETRIES,
     retry_after: float = DEFAULT_RETRY_AFTER,
     deadline: float = float("inf"),
-) -> None:
-    assert qid.startswith("Q"), "QID must start with Q"
+) -> str:
+    assert qid is None or qid.startswith("Q"), "QID must start with Q"
 
     while retries > 0:
         try:
             params = {
-                "id": qid,
                 "token": session.csrf_token,
                 "bot": "1",
                 "assert": "bot",
                 "data": json.dumps(edit_data),
             }
+            if qid is None:
+                params["new"] = "item"
+            else:
+                params["id"] = qid
             if baserevid:
                 params["baserevid"] = str(baserevid)
             if summary:
@@ -358,11 +378,14 @@ def wbeditentity(
 
             success: int = resp.get("success", 0)
             if success == 1:
-                return
-            else:
-                continue
+                return qid or resp["entity"]["id"]
+            assert qid, "wbeditentity failed"
+            continue
 
         except urllib.error.HTTPError as e:
+            # May already be created
+            if qid is None and e.code == 503:
+                raise
             if retries > 0 and _sleep_for_retry(e, retry_after, deadline):
                 retry_after *= 2
                 continue

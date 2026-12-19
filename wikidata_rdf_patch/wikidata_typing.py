@@ -50,7 +50,7 @@ Statement = TypedDict(
     "Statement",
     {
         "type": Required[str],
-        "id": Required[str],
+        "id": str,
         "mainsnak": Required["Snak"],
         "rank": Required["Rank"],
         "qualifiers": dict[str, list["Snak"]],

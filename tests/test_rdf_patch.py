@@ -1,5 +1,6 @@
 from io import StringIO
 
+import pytest
 from rdflib import XSD, BNode, Graph, Literal, URIRef
 
 from wikidata_rdf_patch import actions_logging, mediawiki_api
@@ -31,6 +32,7 @@ from wikidata_rdf_patch.rdf_patch import (
     _resolve_statement_qualifiers_order,
     _resolve_statement_snak,
     process_graph,
+    process_new_items,
 )
 from wikidata_rdf_patch.wikidata_typing import (
     QuantityDataValue,
@@ -1392,3 +1394,69 @@ def test_item_deleted_modification() -> None:
     """
     edits = list(process_graph(StringIO(triples)))
     assert len(edits) == 0
+
+
+def test_new_item() -> None:
+    triples = r"""
+        _:item a wikibase:Item ;
+          rdfs:label "Example's \"Café\""@en ;
+          schema:description "example item"@en ;
+          wikidatabots:ifNoneMatch "haswbstatement:\"P370=example\"" ;
+          wdt:P31 wd:Q5 ;
+          p:P370 [ ps:P370 "example" ; pq:P2536 "1" ] ;
+          p:P577 [
+            ps:P577 "2026-01-02"^^xsd:date ;
+            prov:wasDerivedFrom [ pr:P854 <https://example.com/1> ]
+          ] ;
+          wikidatabots:editSummary "Create example" .
+    """
+    assert list(process_graph(StringIO(triples))) == []
+
+    items = list(process_new_items(StringIO(triples)))
+    assert len(items) == 1
+    item = items[0]
+    assert item.if_none_match == 'haswbstatement:"P370=example"'
+    assert item.labels == {"en": {"language": "en", "value": 'Example\'s "Café"'}}
+    assert item.descriptions == {"en": {"language": "en", "value": "example item"}}
+    assert item.summary == "Create example"
+
+    assert all("id" not in claim for claim in item.claims)
+    claims = {claim["mainsnak"]["property"]: claim for claim in item.claims}
+    assert claims.keys() == {"P31", "P370", "P577"}
+    assert claims["P31"]["mainsnak"]["snaktype"] == "value"
+    assert claims["P31"]["mainsnak"]["datavalue"]["type"] == "wikibase-entityid"
+    assert claims["P31"]["mainsnak"]["datavalue"]["value"]["id"] == "Q5"
+    assert claims["P370"]["qualifiers"]["P2536"][0]["snaktype"] == "value"
+    assert claims["P370"]["qualifiers"]["P2536"][0]["datavalue"]["value"] == "1"
+    assert "P854" in claims["P577"]["references"][0]["snaks"]
+
+
+@pytest.mark.parametrize(
+    ("properties", "message"),
+    [
+        ('rdfs:label "Example"@en', "ifNoneMatch"),
+        ('rdfs:label "Example"@en ; wikidatabots:ifNoneMatch ""', "ifNoneMatch"),
+        (
+            'rdfs:label "Example"@en ; wikidatabots:ifNoneMatch "one", "two"',
+            "ifNoneMatch",
+        ),
+        ('wikidatabots:ifNoneMatch "example"', "rdfs:label"),
+        ('rdfs:label "Example" ; wikidatabots:ifNoneMatch "example"', "language"),
+        (
+            'rdfs:label "One"@en, "Two"@en ; wikidatabots:ifNoneMatch "example"',
+            "two en values",
+        ),
+    ],
+)
+def test_new_item_rejects_incomplete_item(properties: str, message: str) -> None:
+    triples = f"_:item a wikibase:Item ; wdt:P31 wd:Q5 ; {properties} ."
+    with pytest.raises(ValueError, match=message):
+        _ = list(process_new_items(StringIO(triples)))
+
+
+def test_new_item_ignores_other_subjects() -> None:
+    triples = """
+        wd:Q42 wdt:P31 wd:Q5 ; p:P370 [ ps:P370 "example" ; pq:P2536 "1" ] .
+        _:untyped rdfs:label "Example"@en ; wdt:P31 wd:Q5 .
+    """
+    assert list(process_new_items(StringIO(triples))) == []
